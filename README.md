@@ -20,7 +20,7 @@ You can now configure multiple printers on a single Raspberry Pi. Each printer c
 - Individual GPIO pins for LED and button control
 - Prusa Link integration to check if printer is online before uploading
 
-The script only uploads camera snapshots when the printer is detected as online via the Prusa Link API.
+The script uploads snapshots while the printer state is `Printing`. When the state changes from `Printing` to `Operational`, it takes and uploads two more snapshot cycles, then stops until printing starts again. If the printer state cannot be fetched, that cycle is skipped without changing the remembered state.
 
 ## Dependencies
 * fswebcam

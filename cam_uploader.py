@@ -21,6 +21,7 @@ INTERVAL_SECONDS = config['interval_seconds']
 # --- CONFIGURATION ---
 SNAPSHOT_URL = "https://connect.prusa3d.com/c/snapshot"
 INFO_URL = "https://connect.prusa3d.com/c/info"
+COOLDOWN_CYCLES = 2
 
 # Global state for each printer's manual override (keyed by printer name)
 manual_overrides = {}
@@ -68,16 +69,16 @@ def init_gpio_for_printer(printer):
         print(f"[{printer_name}] Continuing without LED control...")
         printer['led_control_enabled'] = False
 
-def is_printer_online(printer):
-    """Check if printer is online via Prusa Link API"""
+def get_printer_state(printer):
+    """Return the normalized Prusa Link printer state, or None if unavailable."""
     try:
         ip = printer.get('prusa_link_ip')
         user = printer.get('prusa_link_user')
         password = printer.get('prusa_link_password')
         
         if not ip:
-            print(f"[{printer['name']}] No Prusa Link IP configured, skipping online check")
-            return True  # If no IP configured, assume online
+            print(f"[{printer['name']}] No Prusa Link IP configured, assuming printing")
+            return "printing"
         
         url = f"http://{ip}/api/printer"
         auth = HTTPDigestAuth(user, password) if user and password else None
@@ -85,17 +86,39 @@ def is_printer_online(printer):
         response = requests.get(url, auth=auth, timeout=5)
         if response.status_code == 200:
             data = response.json()
-            # Check if printer state indicates it's operational
-            state = data.get('state', {}).get('text', '').lower()
-            is_online = state in [ 'printing' ] #'operational','paused', 'ready'
-            print(f"[{printer['name']}] Printer state: {state} - {'Online' if is_online else 'Offline'}")
-            return is_online
+            state = data.get('state', {}).get('text', '').strip().lower()
+            if not state:
+                print(f"[{printer['name']}] Prusa Link response did not include a printer state")
+                return None
+            print(f"[{printer['name']}] Printer state: {state}")
+            return state
         else:
             print(f"[{printer['name']}] Prusa Link returned status {response.status_code}")
-            return False
+            return None
     except Exception as e:
         print(f"[{printer['name']}] Error checking printer status: {e}")
-        return False
+        return None
+
+def should_capture_cycle(state, printer_runtime, printer_name):
+    """Capture while printing and for two cycles after printing becomes operational."""
+    previous_state = printer_runtime['last_state']
+
+    if state == "printing":
+        printer_runtime['cooldown_cycles'] = 0
+        should_capture = True
+    elif state == "operational":
+        if previous_state == "printing":
+            printer_runtime['cooldown_cycles'] = COOLDOWN_CYCLES
+            print(f"[{printer_name}] Print finished; capturing {COOLDOWN_CYCLES} cooldown cycles")
+
+        should_capture = printer_runtime['cooldown_cycles'] > 0
+        if should_capture:
+            printer_runtime['cooldown_cycles'] -= 1
+    else:
+        should_capture = False
+
+    printer_runtime['last_state'] = state
+    return should_capture
 
 def get_real_temp(sensor_path=None):
     """Read temperature from a DS18B20 sensor"""
@@ -188,6 +211,10 @@ if __name__ == "__main__":
                 print(f"[{printer['name']}] Failed to init {cam['name']}: {e}")
     
     print(f"Starting camera upload loop (interval: {INTERVAL_SECONDS}s)")
+    printer_runtime = {
+        printer['name']: {'last_state': None, 'cooldown_cycles': 0}
+        for printer in PRINTERS
+    }
     
     while True:
         for printer in PRINTERS:
@@ -195,9 +222,13 @@ if __name__ == "__main__":
             led_enabled = printer.get('led_control_enabled', False)
             led_pin = printer.get('led_pin')
             
-            # Check if printer is online before processing cameras
-            if not is_printer_online(printer):
-                print(f"[{printer_name}] Printer is offline, skipping camera uploads")
+            state = get_printer_state(printer)
+            if state is None:
+                print(f"[{printer_name}] Printer state unavailable, skipping this cycle")
+                continue
+
+            if not should_capture_cycle(state, printer_runtime[printer_name], printer_name):
+                print(f"[{printer_name}] No print or cooldown capture due")
                 continue
             
             snapshots = []
