@@ -1,4 +1,8 @@
+import base64
 from io import BytesIO
+import hmac
+import html
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import subprocess
 import requests
 from requests.auth import HTTPDigestAuth
@@ -7,6 +11,8 @@ import time
 import json
 import os
 import RPi.GPIO as GPIO
+import threading
+from urllib.parse import urlsplit
 from PIL import Image, ImageDraw, ImageFont
 
 # Load configuration from JSON file
@@ -17,6 +23,21 @@ with open(config_path, 'r') as f:
 # Extract configuration values
 PRINTERS = config['printers']
 INTERVAL_SECONDS = config['interval_seconds']
+STREAM_CONFIG = config.get('stream_server', {})
+STREAM_ENABLED = STREAM_CONFIG.get('enabled', False)
+STREAM_BIND = STREAM_CONFIG.get('bind', '0.0.0.0')
+STREAM_PORT = STREAM_CONFIG.get('port', 8080)
+STREAM_USERNAME = STREAM_CONFIG.get('username', '')
+STREAM_PASSWORD = STREAM_CONFIG.get('password', '')
+STREAM_FRAME_INTERVAL = STREAM_CONFIG.get('frame_interval_seconds', 1.0)
+
+if STREAM_ENABLED:
+    if not STREAM_USERNAME or not STREAM_PASSWORD:
+        raise ValueError("stream_server requires a non-empty username and password")
+    if not isinstance(STREAM_PORT, int) or not 1 <= STREAM_PORT <= 65535:
+        raise ValueError("stream_server.port must be between 1 and 65535")
+    if not isinstance(STREAM_FRAME_INTERVAL, (int, float)) or STREAM_FRAME_INTERVAL <= 0:
+        raise ValueError("stream_server.frame_interval_seconds must be greater than zero")
 
 # --- CONFIGURATION ---
 SNAPSHOT_URL = "https://connect.prusa3d.com/c/snapshot"
@@ -25,6 +46,169 @@ COOLDOWN_CYCLES = 2
 
 # Global state for each printer's manual override (keyed by printer name)
 manual_overrides = {}
+stream_viewers = {printer['name']: 0 for printer in PRINTERS}
+capture_lights = set()
+light_state_lock = threading.RLock()
+camera_locks = {}
+camera_locks_lock = threading.Lock()
+stream_cameras = {}
+for printer in PRINTERS:
+    for cam in printer['cameras']:
+        stream_id = str(len(stream_cameras))
+        stream_cameras[stream_id] = (printer, cam)
+
+def update_printer_light(printer):
+    """Keep the light on while manually overridden, streaming, or capturing."""
+    printer_name = printer['name']
+    led_pin = printer.get('led_pin')
+    if not printer.get('led_control_enabled', False) or led_pin is None:
+        return
+
+    with light_state_lock:
+        light_on = (
+            manual_overrides.get(printer_name, False)
+            or stream_viewers.get(printer_name, 0) > 0
+            or printer_name in capture_lights
+        )
+        GPIO.output(led_pin, GPIO.HIGH if light_on else GPIO.LOW)
+
+def set_capture_light(printer, enabled):
+    printer_name = printer['name']
+    with light_state_lock:
+        if enabled:
+            capture_lights.add(printer_name)
+        else:
+            capture_lights.discard(printer_name)
+    update_printer_light(printer)
+
+def change_stream_viewers(printer, increment):
+    printer_name = printer['name']
+    with light_state_lock:
+        stream_viewers[printer_name] = max(0, stream_viewers.get(printer_name, 0) + increment)
+    update_printer_light(printer)
+
+def get_camera_lock(cam):
+    with camera_locks_lock:
+        return camera_locks.setdefault(cam['path'], threading.Lock())
+
+def stream_authorized(handler):
+    expected = "Basic " + base64.b64encode(
+        f"{STREAM_USERNAME}:{STREAM_PASSWORD}".encode("utf-8")
+    ).decode("ascii")
+    provided = handler.headers.get("Authorization", "")
+    if hmac.compare_digest(provided, expected):
+        return True
+
+    handler.send_response(401)
+    handler.send_header("WWW-Authenticate", 'Basic realm="Printer cameras"')
+    handler.send_header("Content-Length", "0")
+    handler.end_headers()
+    return False
+
+class VideoStreamServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+class VideoStreamHandler(BaseHTTPRequestHandler):
+    daemon_threads = True
+
+    def do_GET(self):
+        if not stream_authorized(self):
+            return
+
+        request_path = urlsplit(self.path).path
+        if request_path == "/":
+            links = "".join(
+                f'<li>{html.escape(printer["name"])} — {html.escape(cam["name"])}: '
+                f'<a href="/stream/{stream_id}">/stream/{stream_id}</a></li>'
+                for stream_id, (printer, cam) in stream_cameras.items()
+            )
+            body = (
+                "<!doctype html><html><body><h1>Printer camera streams</h1>"
+                f"<ul>{links}</ul></body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        prefix = "/stream/"
+        stream_id = request_path[len(prefix):] if request_path.startswith(prefix) else ""
+        camera_entry = stream_cameras.get(stream_id)
+        if camera_entry is None:
+            self.send_error(404, "Unknown camera stream")
+            return
+
+        printer, cam = camera_entry
+        change_stream_viewers(printer, 1)
+        try:
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                last_slow_capture_warning = time.monotonic() - 30
+                while True:
+                    frame_started = time.monotonic()
+                    try:
+                        snapshot = capture_camera(cam, printer, skip_frames=0)
+                    except (OSError, subprocess.CalledProcessError) as error:
+                        print(f"[{printer['name']}] Stream capture failed for {cam['name']}: {error}")
+                        remaining = STREAM_FRAME_INTERVAL - (time.monotonic() - frame_started)
+                        if remaining > 0:
+                            time.sleep(remaining)
+                        continue
+
+                    capture_duration = time.monotonic() - frame_started
+                    if (
+                        capture_duration > STREAM_FRAME_INTERVAL
+                        and time.monotonic() - last_slow_capture_warning >= 30
+                    ):
+                        print(
+                            f"[{printer['name']}] Stream capture for {cam['name']} took "
+                            f"{capture_duration:.1f}s (configured frame interval: "
+                            f"{STREAM_FRAME_INTERVAL:.1f}s)"
+                        )
+                        last_slow_capture_warning = time.monotonic()
+
+                    frame = (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        + f"Content-Length: {len(snapshot)}\r\n\r\n".encode("ascii")
+                        + snapshot
+                        + b"\r\n"
+                    )
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+                    remaining = STREAM_FRAME_INTERVAL - (time.monotonic() - frame_started)
+                    if remaining > 0:
+                        time.sleep(remaining)
+            except OSError:
+                pass
+        finally:
+            change_stream_viewers(printer, -1)
+
+    def log_message(self, format, *args):
+        print(f"[Video] {self.address_string()} - {format % args}")
+
+def start_stream_server():
+    if not STREAM_ENABLED:
+        print("Video stream server disabled in configuration")
+        return
+
+    try:
+        server = VideoStreamServer((STREAM_BIND, STREAM_PORT), VideoStreamHandler)
+    except OSError as error:
+        print(f"Warning: Could not start video stream server: {error}")
+        return
+
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"Video stream server listening on {STREAM_BIND}:{STREAM_PORT}")
+    for stream_id, (printer, cam) in stream_cameras.items():
+        print(f"[{printer['name']}] {cam['name']} stream: /stream/{stream_id}")
 
 # Initialize GPIO for each printer with LED control enabled
 def init_gpio_for_printer(printer):
@@ -34,7 +218,7 @@ def init_gpio_for_printer(printer):
     led_pin = printer.get('led_pin')
     button_pin = printer.get('button_pin')
     
-    if led_pin is None or button_pin is None:
+    if led_pin is None:
         return
     
     printer_name = printer['name']
@@ -44,24 +228,27 @@ def init_gpio_for_printer(printer):
         # Clean up pins first if they were previously used
         try:
             GPIO.cleanup(led_pin)
-            GPIO.cleanup(button_pin)
+            if button_pin is not None:
+                GPIO.cleanup(button_pin)
         except:
             pass
         
         GPIO.setup(led_pin, GPIO.OUT)
-        GPIO.setup(button_pin, GPIO.IN)
-        
-        def toggle_light(channel):
-            manual_overrides[printer_name] = not manual_overrides[printer_name]
-            if manual_overrides[printer_name]:
-                GPIO.output(led_pin, GPIO.HIGH)
-                print(f"[{printer_name}] Manual Override: LED ON")
-            else:
-                GPIO.output(led_pin, GPIO.LOW)
-                print(f"[{printer_name}] Manual Override: OFF (Back to Flashlight mode)")
-        
-        # Setup the "Listen" for button press
-        GPIO.add_event_detect(button_pin, GPIO.FALLING, callback=toggle_light, bouncetime=300)
+        if button_pin is not None:
+            GPIO.setup(button_pin, GPIO.IN)
+
+            def toggle_light(channel):
+                with light_state_lock:
+                    manual_overrides[printer_name] = not manual_overrides[printer_name]
+                    override_enabled = manual_overrides[printer_name]
+                update_printer_light(printer)
+                if override_enabled:
+                    print(f"[{printer_name}] Manual Override: LED ON")
+                else:
+                    print(f"[{printer_name}] Manual Override: OFF (Back to automatic light control)")
+
+            GPIO.add_event_detect(button_pin, GPIO.FALLING, callback=toggle_light, bouncetime=300)
+
         GPIO.output(led_pin, GPIO.LOW)  # Initially turn LED off
         print(f"[{printer_name}] GPIO initialized successfully")
     except Exception as e:
@@ -149,15 +336,16 @@ def update_cam_info(cam):
     }
     requests.put(INFO_URL, headers=headers, json=payload)
 
-def capture_camera(cam, printer):
+def capture_camera(cam, printer, skip_frames=5):
     """Capture and process a camera snapshot in memory"""
     res_str = f"{cam['width']}x{cam['height']}"
     
-    result = subprocess.run(
-        ["fswebcam", "-d", cam["path"], "-r", res_str, "--no-banner", "-S", "5", "-"],
-        check=True,
-        stdout=subprocess.PIPE,
-    )
+    with get_camera_lock(cam):
+        result = subprocess.run(
+            ["fswebcam", "-d", cam["path"], "-r", res_str, "--no-banner", "-S", str(skip_frames), "-"],
+            check=True,
+            stdout=subprocess.PIPE,
+        )
 
     with Image.open(BytesIO(result.stdout)) as img:
         if cam["overlay_temp"]:
@@ -211,6 +399,7 @@ if __name__ == "__main__":
                 print(f"[{printer['name']}] Failed to init {cam['name']}: {e}")
     
     print(f"Starting camera upload loop (interval: {INTERVAL_SECONDS}s)")
+    start_stream_server()
     printer_runtime = {
         printer['name']: {'last_state': None, 'cooldown_cycles': 0}
         for printer in PRINTERS
@@ -233,11 +422,9 @@ if __name__ == "__main__":
             
             snapshots = []
             try:
+                set_capture_light(printer, True)
                 if led_enabled and led_pin is not None:
-                    manual = manual_overrides.get(printer_name, False)
-                    if not manual:
-                        GPIO.output(led_pin, GPIO.HIGH)
-                        time.sleep(1)  # Wait for camera exposure to adjust
+                    time.sleep(1)  # Wait for camera exposure to adjust
 
                 for cam in printer['cameras']:
                     try:
@@ -246,10 +433,7 @@ if __name__ == "__main__":
                     except Exception as e:
                         print(f"[{printer_name}] Error on {cam['name']}: {e}")
             finally:
-                if led_enabled and led_pin is not None:
-                    manual = manual_overrides.get(printer_name, False)
-                    if not manual:
-                        GPIO.output(led_pin, GPIO.LOW)
+                set_capture_light(printer, False)
 
             for cam, snapshot in snapshots:
                 try:

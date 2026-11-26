@@ -22,6 +22,8 @@ You can now configure multiple printers on a single Raspberry Pi. Each printer c
 
 The script uploads snapshots while the printer state is `Printing`. When the state changes from `Printing` to `Operational`, it takes and uploads two more snapshot cycles, then stops until printing starts again. If the printer state cannot be fetched, that cycle is skipped without changing the remembered state.
 
+An optional MJPEG server can also provide live camera feeds. It uses the same camera capture path as the uploader, so access to each physical camera is serialized. The printer light stays on while at least one stream viewer is connected, and returns to automatic print/cooldown behavior after the last viewer disconnects. The button override continues to work.
+
 ## Dependencies
 * fswebcam
 * python3-requests
@@ -72,7 +74,24 @@ Edit the configuration file with your printer and camera details.
 | parameter | description |
 | --------- | ---------- |
 | interval_seconds | Time in seconds between camera uploads |
+| stream_server | Optional live video server settings; see below |
 | printers | Array of printer configurations |
+
+### Live Video Server
+Add a `stream_server` object to `config.json` to enable live video:
+
+| parameter | description |
+| --------- | ---------- |
+| enabled | Set to `true` to start the MJPEG server (default: `false`) |
+| bind | Interface address to listen on; `0.0.0.0` listens on all interfaces |
+| port | HTTP port (default: `8080`) |
+| username | Required HTTP Basic Authentication username |
+| password | Required HTTP Basic Authentication password; use a long unique value |
+| frame_interval_seconds | Delay between frames per viewer (default: `1.0`) |
+
+The server provides a protected camera list at `http://<raspberry-pi>:8080/` and stream URLs at `/stream/0`, `/stream/1`, etc., in the same order as cameras appear in the configuration. In Home Assistant, add the **MJPEG IP Camera** integration (not Generic Camera), using the stream URL and the configured username/password.
+
+Keep the server accessible only from trusted networks such as your VPN. Do not forward its port directly to the internet. Basic Authentication does not encrypt HTTP traffic; access it over your VPN.
 
 ### Printer Parameters
 | parameter | description |
