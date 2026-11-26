@@ -10,7 +10,9 @@ import glob
 import time
 import json
 import os
+import stat
 import RPi.GPIO as GPIO
+import tempfile
 import threading
 from urllib.parse import urlsplit
 from PIL import Image, ImageDraw, ImageFont
@@ -30,6 +32,10 @@ STREAM_PORT = STREAM_CONFIG.get('port', 8080)
 STREAM_USERNAME = STREAM_CONFIG.get('username', '')
 STREAM_PASSWORD = STREAM_CONFIG.get('password', '')
 STREAM_FRAME_INTERVAL = STREAM_CONFIG.get('frame_interval_seconds', 1.0)
+BRIGHTNESS_PERCENT = config.get('brightness_percent', 100)
+
+if not isinstance(BRIGHTNESS_PERCENT, int) or isinstance(BRIGHTNESS_PERCENT, bool) or not 0 <= BRIGHTNESS_PERCENT <= 100:
+    raise ValueError("brightness_percent must be an integer between 0 and 100")
 
 if STREAM_ENABLED:
     if not STREAM_USERNAME or not STREAM_PASSWORD:
@@ -49,6 +55,8 @@ manual_overrides = {}
 stream_viewers = {printer['name']: 0 for printer in PRINTERS}
 capture_lights = set()
 light_state_lock = threading.RLock()
+brightness_config_lock = threading.Lock()
+led_pwms = {}
 camera_locks = {}
 camera_locks_lock = threading.Lock()
 stream_cameras = {}
@@ -70,7 +78,52 @@ def update_printer_light(printer):
             or stream_viewers.get(printer_name, 0) > 0
             or printer_name in capture_lights
         )
-        GPIO.output(led_pin, GPIO.HIGH if light_on else GPIO.LOW)
+        pwm = led_pwms.get(printer_name)
+        if pwm is not None:
+            pwm.ChangeDutyCycle(BRIGHTNESS_PERCENT if light_on else 0)
+        else:
+            GPIO.output(led_pin, GPIO.HIGH if light_on else GPIO.LOW)
+
+def persist_brightness(percent):
+    updated_config = dict(config)
+    updated_config['brightness_percent'] = percent
+    config_mode = stat.S_IMODE(os.stat(config_path).st_mode)
+    fd, temp_path = tempfile.mkstemp(prefix='.config-', suffix='.tmp', dir=os.path.dirname(config_path))
+    try:
+        os.fchmod(fd, config_mode)
+        with os.fdopen(fd, 'w') as config_file:
+            json.dump(updated_config, config_file, indent=4)
+            config_file.write('\n')
+            config_file.flush()
+            os.fsync(config_file.fileno())
+        os.replace(temp_path, config_path)
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(temp_path)
+        except FileNotFoundError:
+            pass
+        raise
+
+    config['brightness_percent'] = percent
+
+def set_brightness(percent):
+    global BRIGHTNESS_PERCENT
+
+    if not isinstance(percent, int) or isinstance(percent, bool) or not 0 <= percent <= 100:
+        raise ValueError("Brightness must be an integer between 0 and 100")
+
+    with brightness_config_lock:
+        persist_brightness(percent)
+        BRIGHTNESS_PERCENT = percent
+
+    for printer in PRINTERS:
+        update_printer_light(printer)
+
+    print(f"LED brightness set to {percent}%")
 
 def set_capture_light(printer, enabled):
     printer_name = printer['name']
@@ -123,8 +176,27 @@ class VideoStreamHandler(BaseHTTPRequestHandler):
                 for stream_id, (printer, cam) in stream_cameras.items()
             )
             body = (
-                "<!doctype html><html><body><h1>Printer camera streams</h1>"
-                f"<ul>{links}</ul></body></html>"
+                "<!doctype html><html><head><meta name='viewport' content='width=device-width'>"
+                "<title>Printer cameras</title></head><body><h1>Printer cameras</h1>"
+                "<label for='brightness'>Global light brightness: "
+                f"<output id='brightness-value'>{BRIGHTNESS_PERCENT}</output>%</label><br>"
+                f"<input id='brightness' type='range' min='0' max='100' value='{BRIGHTNESS_PERCENT}'>"
+                "<p id='brightness-status' aria-live='polite'></p><ul>"
+                f"{links}</ul><script>"
+                "const slider=document.getElementById('brightness');"
+                "const value=document.getElementById('brightness-value');"
+                "const status=document.getElementById('brightness-status');"
+                "slider.addEventListener('input',()=>{value.value=slider.value;});"
+                "slider.addEventListener('change',async()=>{"
+                "status.textContent='Saving…';"
+                "try{const response=await fetch('/brightness',{method:'POST',"
+                "headers:{'Content-Type':'application/json'},"
+                "body:JSON.stringify({brightness_percent:Number(slider.value)})});"
+                "const result=await response.json();"
+                "if(!response.ok)throw new Error(result.error||'Unable to save brightness');"
+                "status.textContent='Saved';"
+                "}catch(error){status.textContent=error.message;}});"
+                "</script></body></html>"
             ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -191,6 +263,40 @@ class VideoStreamHandler(BaseHTTPRequestHandler):
         finally:
             change_stream_viewers(printer, -1)
 
+    def do_POST(self):
+        if not stream_authorized(self):
+            return
+        if urlsplit(self.path).path != "/brightness":
+            self.send_error(404, "Unknown endpoint")
+            return
+
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if not 1 <= content_length <= 1024:
+                raise ValueError("Request body must be between 1 and 1024 bytes")
+            payload = json.loads(self.rfile.read(content_length))
+            if not isinstance(payload, dict):
+                raise ValueError("Request body must be a JSON object")
+            percent = payload.get("brightness_percent")
+            set_brightness(percent)
+        except (ValueError, json.JSONDecodeError) as error:
+            self.send_json(400, {"error": str(error)})
+            return
+        except OSError as error:
+            print(f"[Video] Could not persist LED brightness: {error}")
+            self.send_json(500, {"error": "Could not save brightness to config.json"})
+            return
+
+        self.send_json(200, {"brightness_percent": BRIGHTNESS_PERCENT})
+
+    def send_json(self, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def log_message(self, format, *args):
         print(f"[Video] {self.address_string()} - {format % args}")
 
@@ -234,6 +340,9 @@ def init_gpio_for_printer(printer):
             pass
         
         GPIO.setup(led_pin, GPIO.OUT)
+        pwm = GPIO.PWM(led_pin, 1000)
+        pwm.start(0)
+        led_pwms[printer_name] = pwm
         if button_pin is not None:
             GPIO.setup(button_pin, GPIO.IN)
 
@@ -249,7 +358,7 @@ def init_gpio_for_printer(printer):
 
             GPIO.add_event_detect(button_pin, GPIO.FALLING, callback=toggle_light, bouncetime=300)
 
-        GPIO.output(led_pin, GPIO.LOW)  # Initially turn LED off
+        update_printer_light(printer)
         print(f"[{printer_name}] GPIO initialized successfully")
     except Exception as e:
         print(f"[{printer_name}] Warning: Could not initialize GPIO: {e}")
