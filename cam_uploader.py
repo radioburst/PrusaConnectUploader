@@ -1,3 +1,4 @@
+from io import BytesIO
 import subprocess
 import requests
 from requests.auth import HTTPDigestAuth
@@ -86,7 +87,7 @@ def is_printer_online(printer):
             data = response.json()
             # Check if printer state indicates it's operational
             state = data.get('state', {}).get('text', '').lower()
-            is_online = state in ['operational', 'printing', 'paused', 'ready']
+            is_online = state in [ 'printing' ] #'operational','paused', 'ready'
             print(f"[{printer['name']}] Printer state: {state} - {'Online' if is_online else 'Offline'}")
             return is_online
         else:
@@ -125,45 +126,46 @@ def update_cam_info(cam):
     }
     requests.put(INFO_URL, headers=headers, json=payload)
 
-def process_camera(cam, printer):
-    """Process and upload a single camera snapshot"""
-    raw_file = f"/tmp/{cam['fingerprint']}_raw.jpg"
-    out_file = f"/tmp/{cam['fingerprint']}_final.jpg"
+def capture_camera(cam, printer):
+    """Capture and process a camera snapshot in memory"""
     res_str = f"{cam['width']}x{cam['height']}"
     
-    # 1. Capture using the camera's specific resolution
-    subprocess.run(["fswebcam", "-d", cam["path"], "-r", res_str, "--no-banner", "-S", "10", raw_file], check=True)
+    result = subprocess.run(
+        ["fswebcam", "-d", cam["path"], "-r", res_str, "--no-banner", "-S", "5", "-"],
+        check=True,
+        stdout=subprocess.PIPE,
+    )
 
-    # 2. Overlay
-    img = Image.open(raw_file)
-    if cam["overlay_temp"]:
-        draw = ImageDraw.Draw(img)
-     
-        font_size = int(cam["width"] / 35)
-        try: 
-            font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", font_size)
-        except: 
-            font = ImageFont.load_default()
-        
-        # Get temperature from printer's specific sensor
-        temp_sensor_path = printer.get('temp_sensor_path')
-        text = f"Enclosure: {get_real_temp(temp_sensor_path)}"
-        bbox = draw.textbbox((20, 20), text, font=font)
-        rect_bg = [bbox[0]-8, bbox[1]-8, bbox[2]+8, bbox[3]+8]
-        draw.rectangle(rect_bg, fill=(255, 255, 255))
-        text_color = (255, 128, 0)  # Prusa Orange
-        draw.text((20, 20), text, fill=text_color, font=font)
-    img.save(out_file)
+    with Image.open(BytesIO(result.stdout)) as img:
+        if cam["overlay_temp"]:
+            draw = ImageDraw.Draw(img)
 
-    # 3. Upload
+            font_size = int(cam["width"] / 35)
+            try:
+                font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", font_size)
+            except:
+                font = ImageFont.load_default()
+
+            temp_sensor_path = printer.get('temp_sensor_path')
+            text = f"Enclosure: {get_real_temp(temp_sensor_path)}"
+            bbox = draw.textbbox((20, 20), text, font=font)
+            rect_bg = [bbox[0]-8, bbox[1]-8, bbox[2]+8, bbox[3]+8]
+            draw.rectangle(rect_bg, fill=(255, 255, 255))
+            text_color = (255, 128, 0)
+            draw.text((20, 20), text, fill=text_color, font=font)
+
+        output = BytesIO()
+        img.save(output, format="JPEG")
+        return output.getvalue()
+
+def upload_camera(snapshot, cam, printer):
     headers = {"fingerprint": cam["fingerprint"], "token": cam["token"], "content-type": "image/jpg"}
-    with open(out_file, "rb") as f:
-        r = requests.put(SNAPSHOT_URL, headers=headers, data=f, timeout=15)
-        if r.status_code not in [200, 204]:
-            print(f"[{printer['name']}] Server rejected {cam['name']} with code {r.status_code}: {r.text}")
-            r.raise_for_status()
-        else:
-            print(f"[{printer['name']}] Successfully uploaded {cam['name']}")
+    r = requests.put(SNAPSHOT_URL, headers=headers, data=snapshot, timeout=15)
+    if r.status_code not in [200, 204]:
+        print(f"[{printer['name']}] Server rejected {cam['name']} with code {r.status_code}: {r.text}")
+        r.raise_for_status()
+    else:
+        print(f"[{printer['name']}] Successfully uploaded {cam['name']}")
 
 if __name__ == "__main__":
     try:
@@ -198,24 +200,31 @@ if __name__ == "__main__":
                 print(f"[{printer_name}] Printer is offline, skipping camera uploads")
                 continue
             
-            for cam in printer['cameras']:
-                # Control LED if enabled
+            snapshots = []
+            try:
                 if led_enabled and led_pin is not None:
                     manual = manual_overrides.get(printer_name, False)
                     if not manual:
                         GPIO.output(led_pin, GPIO.HIGH)
                         time.sleep(1)  # Wait for camera exposure to adjust
-                
-                try:
-                    process_camera(cam, printer)
-                    print(f"[{printer_name}] Updated {cam['name']} ({cam['width']}x{cam['height']})")
-                except Exception as e:
-                    print(f"[{printer_name}] Error on {cam['name']}: {e}")
-                
-                # Turn LED off if not in manual override mode
+
+                for cam in printer['cameras']:
+                    try:
+                        snapshot = capture_camera(cam, printer)
+                        snapshots.append((cam, snapshot))
+                    except Exception as e:
+                        print(f"[{printer_name}] Error on {cam['name']}: {e}")
+            finally:
                 if led_enabled and led_pin is not None:
                     manual = manual_overrides.get(printer_name, False)
                     if not manual:
                         GPIO.output(led_pin, GPIO.LOW)
+
+            for cam, snapshot in snapshots:
+                try:
+                    upload_camera(snapshot, cam, printer)
+                    print(f"[{printer_name}] Updated {cam['name']} ({cam['width']}x{cam['height']})")
+                except Exception as e:
+                    print(f"[{printer_name}] Error on {cam['name']}: {e}")
         
         time.sleep(INTERVAL_SECONDS)  # sleep until next cycle

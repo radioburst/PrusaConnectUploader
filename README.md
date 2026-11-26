@@ -11,7 +11,7 @@ With the MK3.5 Upgrade I started to use Prusa Connect but I couldn't show my Enc
 This Docu is mainly made for my future self. But please feel free to add and improve!
 
 ## How it works
-Basically I use fswebcam to get snapshots from my usb cams and since there is sadly no Enclosure Temp Endpoint in Prusa Connect I simply add and Overlay in the Snapshots. Furthermore I added a "Flashlight" function to it. The Script turns on the LED lights before it takes the snapshots and than turns it off again. There is also a Button connected to the Pi which can overwrite this so it stays on.
+Basically I use fswebcam to get snapshots from my USB cameras and add the enclosure temperature as an overlay because Prusa Connect has no enclosure temperature endpoint. When LED control is enabled, the script turns on the light, captures all cameras, then turns it off before uploading. Captures and processed images are kept in memory rather than written to disk. A connected button can override the automatic light control and keep the light on.
 
 ### Multiple Printer Support
 You can now configure multiple printers on a single Raspberry Pi. Each printer can have:
@@ -202,4 +202,3 @@ GPIO 26 ----[1kΩ]---------- G (MOSFET - N-Channel)
 ### Operation
 1. GPIO 26 HIGH → MOSFET ON → LED lights up
 2. Button press → GPIO 2 pulled LOW (falling edge) → Toggle override mode
-
